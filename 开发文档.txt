@@ -1,0 +1,437 @@
+以下为「智识岛·个人版」的开发技术文档，涵盖系统架构、模块设计、AI模型集成、数据库结构、接口规范、部署方案等，全部 AI 能力基于智谱免费模型实现。
+
+---
+
+# 智识岛 · 个人版 开发技术文档
+
+| 版本 | 日期       | 修订人 | 说明           |
+|------|------------|--------|----------------|
+| v1.0 | 2026-06-21 | Dev    | 初始版本       |
+
+---
+
+## 1. 引言
+
+### 1.1 项目背景
+“智识岛”是一个面向个人用户的 Web 端成长系统，将**英语学习、打卡监督、资料整理、提示词工具**整合为相互联动的闭环。用户完全掌控数据与成本，所有 AI 调用均使用**智谱免费模型**（GLM-4-Flash 等），可部署于本地或私有云，无需任何商业化组件。
+
+### 1.2 设计目标
+- **数据主权**：全栈数据存储在本地 SQLite，视频分析在浏览器端完成，不传输任何隐私数据到云端。
+- **零成本 AI**：仅调用智谱开放平台提供的免费模型，不产生费用。
+- **深度联动**：四个模块通过后台联动引擎互相增强，形成一个自我进化的个人成长飞轮。
+- **可自维护**：提供 Docker 一键部署，纯个人或小团体使用。
+
+### 1.3 阅读对象
+开发者、自建用户。
+
+---
+
+## 2. 系统总体架构
+
+### 2.1 技术栈选型
+
+| 层级         | 技术选型                                                     |
+|--------------|--------------------------------------------------------------|
+| 前端         | React 18 + Vite + TailwindCSS + Zustand（状态管理）         |
+| 视频行为分析 | TensorFlow.js + BlazePose/HandPose 模型（完全浏览器端）     |
+| 后端         | Python 3.11 + FastAPI                                       |
+| 异步任务     | Celery + Redis（可选轻量，或直接内嵌 APScheduler）          |
+| AI 服务      | 智谱开放平台 API（GLM-4-Flash 免费模型等）                  |
+| 数据库       | SQLite（单文件，通过 SQLAlchemy ORM 操作）                  |
+| 缓存         | 内存缓存（Python dict），可选 Redis（单机安装）             |
+| 文件存储     | 本地文件系统（./data/files），记忆锚点图片等               |
+| 浏览器插件   | Manifest V3 插件，支持剪藏                                |
+| 部署         | Docker + docker-compose                                    |
+
+### 2.2 架构图（逻辑）
+
+```
+浏览器 (React SPA)
+ ├─ 学习中心      ├─ 打卡社区      ├─ 知识库      ├─ 提示词工坊
+ │                   │                   │               │
+ └─────── HTTP/WebSocket ──────────────┘               │
+              │                                     │
+         FastAPI 后端                                │
+              │                                     │
+     ┌───────┼──────────┐                          │
+     │       │          │                          │
+  SQLite  Celery/  智谱API                        │
+          Scheduler (GLM-4-Flash)                  │
+                                                   │
+浏览器插件 ←── 独立 HTTP 接口（本地）──────────────┘
+```
+
+- 前端所有请求统一发往后端 API（默认 `http://localhost:8000`）。
+- 视频分析在浏览器单独线程执行，仅将分析后的**专注分数**发送到后端。
+- 联动引擎以后台定时任务 + 事件驱动方式运行。
+
+---
+
+## 3. AI 模型集成方案
+
+### 3.1 智谱免费模型选用
+
+根据智谱开放平台当前免费策略，本项目固定使用以下免费模型：
+
+| 场景               | 模型名称             | 说明                                 |
+|--------------------|----------------------|--------------------------------------|
+| 通用对话、文本生成 | `GLM-4-Flash`        | 免费，支持 128K 上下文，速度快       |
+| 图像理解/多模态    | `GLM-4V-Flash`       | 免费，用于记忆锚点图片生成（输入图片+描述） |
+| 嵌入 (Embedding)   | `embedding-2`        | 免费，用于知识库向量检索             |
+| 语音转写 (ASR)     | 暂用浏览器 Web Speech API 或本地 Whisper.cpp（免费） | 智谱免费语音模型如有可用也可接入 |
+
+> 注意：所有模型调用须遵守智谱开放平台的免费限制（QPS、Token 量等），应用层需实现请求排队与降级。
+
+### 3.2 API 统一网关
+
+在 FastAPI 中封装一个 `ZhipuClient` 类，统一处理鉴权、超时、重试、错误处理。
+
+```python
+class ZhipuClient:
+    def __init__(self, api_key: str):
+        from zhipuai import ZhipuAI
+        self.client = ZhipuAI(api_key=api_key)
+
+    def chat(self, messages, model="glm-4-flash", temperature=0.7, max_tokens=2048):
+        # 封装 chat.completions.create
+        ...
+
+    def embedding(self, texts, model="embedding-2"):
+        ...
+```
+
+后端启动时从环境变量 `ZHIPU_API_KEY` 读取密钥，用户部署时自行申请并填入。
+
+### 3.3 各模块 AI 使用详情
+
+| 模块/功能               | 调用的模型        | 输入                   | 输出                         |
+|--------------------------|-------------------|------------------------|------------------------------|
+| 英语场景对话             | GLM-4-Flash       | 系统提示词+对话历史    | 角色回复，附带语法纠正       |
+| 追问式精听               | GLM-4-Flash       | 音频转写文本+引导指令  | 英文问题，评估回答           |
+| 记忆锚点生成             | GLM-4V-Flash      | 单词+用户上传图片      | 融合图片的卡片描述（或直接文本提示合成） |
+| 夸夸信                   | GLM-4-Flash       | 偶像姓名+成就数据      | 书信内容                     |
+| 知识库自动标签与摘要     | GLM-4-Flash       | 文档内容               | 标签+摘要                    |
+| 矛盾检测                 | GLM-4-Flash + embedding-2 | 新内容embedding + 相似检索结果 | 是否矛盾/互补的描述 |
+| 三句话简报               | GLM-4-Flash       | 长文档                 | 三要素输出                   |
+| 遗忘提醒谜题             | GLM-4-Flash       | 笔记内容               | 问答形式的谜题               |
+| 提示词反向拆解           | GLM-4-Flash       | 原回答+期望效果        | 优化提示词+改动解释          |
+| 提示词基因报告           | GLM-4-Flash       | 提示词文本             | 诊断结果与建议               |
+| 每日简报生成             | GLM-4-Flash       | 昨日各模块数据摘要     | 自然语言简报                 |
+
+所有生成类任务严格控制 `max_tokens` 以节省免费额度。
+
+---
+
+## 4. 功能模块详细设计
+
+### 4.1 英语学习中心
+
+#### 4.1.1 场景化AI对话
+- **前端**：类似聊天界面，顶部选择场景（预设或自定义）。发言后实时显示 AI 回复，并高亮语法纠正。
+- **后端**：
+  - 存储每个场景的 System Prompt（角色卡）。
+  - 对话历史保存于本地 SQLite。
+  - 每次用户发言后，API 返回 `{reply, corrections: [{original, correct, explanation}]}`。
+  - 纠正由提示词指定模型输出固定 JSON 结构实现。
+- **联动点**：用户可点击“该表达困难”，将当前句子上下文发送到提示词工坊生成专项训练提示词。
+
+#### 4.1.2 追问式精听
+- **输入**：用户粘贴音频链接或上传文件。后端使用 `whisper`（本地）进行转写（如智谱提供免费ASR则调用，否则本地部署 small 模型）。
+- **练习流程**：
+  1. 系统播放/展示转写文本（可分段）。
+  2. AI 用英文生成理解问题，用户回答。
+  3. AI 评估回答并追问细节，记录听不懂/卡顿部分。
+- **报告**：练习结束后生成弱项报告。
+
+#### 4.1.3 错题熔断
+- **错误库**：表 `grammar_errors` 记录错误类型、次数。
+- **熔断逻辑**：同一种错误类型累计 3 次，相关场景对话按钮锁定，用户需在“熔断解锁区”完成一个长难句分析（从知识库或内置题库抽取），通过后清零计数。
+- **分析提示**：调用 GLM-4-Flash 让学生拆解句子成分，系统评估。
+
+#### 4.1.4 记忆锚点生成
+- 用户输入单词、选择一张本地图片（或上传），前端将图片 Base64 发给后端。
+- 后端调用 `GLM-4V-Flash`，Prompt：“将单词‘xxx’以创意方式融入这张图片，描述最终图像”。返回描述后，后端可使用 Pillow 将文字绘制在图片上，或直接保存文本描述并让前端显示。若需真正生成图像，可调用智谱免费图像模型（如有），否则仅生成概念提示。
+- 生成的卡片存入文件系统，记录到数据库。
+
+### 4.2 打卡社区（个人/小组版）
+
+#### 4.2.1 任务与打卡
+- 用户创建任务，属性：名称、频率（每天/每周）、时段、是否参与对赌。
+- 打卡操作：在 Web 界面点击打卡，可附带笔记。
+- 对赌机制：
+  - 创建对赌群组，成员通过分享邀请码加入。
+  - 押金记录在本地表内，实际资金结算由用户自行通过微信转账等完成。系统只记录承诺和完成情况，不做资金托管。
+  - 每日结算时，未打卡成员的“应付押金”标记，由群主确认后手动重置，系统仅提供统计面板。
+
+#### 4.2.2 虚拟自习室
+- **前端**：调用 `getUserMedia` 获取摄像头，使用 TensorFlow.js 加载 BlazePose 模型，检测人体姿态。规则：
+  - 人脸不可见或长时间离开画面 → 分心。
+  - 检测到手机状物体（HandPose 分类）→ 分心。
+  - 持续专注状态累积计时。
+- 仅在浏览器端计算，后端只接收每隔 1 分钟发送的专注分数（0~100）和时间戳。
+- 前端展示实时专注曲线，退出时保存完整会话。
+
+#### 4.2.3 焦虑粉碎机
+- 用户可提前设置每月“合法堕落日”次数。
+- 打卡中断时，弹出复盘表单（触发原因、情绪、调整措施），提交后消耗一次免罚。
+- 复盘内容写入 `falloff_logs` 表，同时触发知识库存入，以便长期分析。
+
+#### 4.2.4 夸夸信
+- 设定“偶像”后，当连续打卡到达里程碑（7天/30天/100天），后台定时任务生成夸夸信，存为消息，前端顶部提示。
+
+### 4.3 知识库（第二大脑）
+
+#### 4.3.1 采集与剪藏
+- **浏览器插件**：提供一键剪藏正文，发送 POST 请求到本地后端 `/api/knowledge/clip`。
+- **移动端**：由于是 Web 应用，可通过 PWA 分享目标接收 URL，后端抓取内容。
+- 入库时自动：
+  1. 调用 GLM-4-Flash 生成摘要（≤100字）和 3~5 个标签。
+  2. 调用 embedding-2 生成向量，存入 SQLite 向量扩展（如 sqlite-vss 或单独 ChromaDB lite）。为简化部署，可使用 FAISS 本地索引 + SQLite 存储元数据。
+
+#### 4.3.2 矛盾检测与关联
+- 新笔记保存后，异步触发：
+  - 用其 embedding 检索最相似的 5 条已有笔记。
+  - 将新笔记摘要与这 5 条的摘要一起发给 GLM-4-Flash，要求判断关系（支持/反对/补充），输出 JSON。
+- 结果写入 `note_relations` 表，前端动态白板据此绘图。
+
+#### 4.3.3 动态白板
+- 前端使用 React Flow 或自绘 Canvas，展示以笔记为节点的有向图。
+- 右键菜单：拖入笔记，查看关系，手动添加连线。
+- 标记“逻辑空白”：当多篇笔记围绕同一主题但缺少证据时，AI 可提示。
+
+#### 4.3.4 三句话简报
+- 上传文档（PDF/TXT/Markdown），后端解析文本后调用 GLM-4-Flash，返回结构化 JSON：`{what, how, use}`。
+
+#### 4.3.5 遗忘提醒
+- 记录每条笔记的复习间隔，依据艾宾浩斯曲线在临界时间点触发。
+- 提醒内容为从笔记中自动生成的问答谜题（调用 GLM-4-Flash 生成）。用户回答正确则重置间隔。
+
+### 4.4 提示词工坊
+
+#### 4.4.1 反向拆解
+- 用户输入：原 AI 回答文本（可多段）、期望效果描述。
+- 后端发送给 GLM-4-Flash 指令：“分析原回答的不足，生成一条能达到期望效果的改进提示词，并解释修改点”。
+- 返回结果展示对比。
+
+#### 4.4.2 变量调试台
+- 定义提示词模板，其中变量用 `{{style}}`、`{{creativity}}` 等占位。
+- 前端为每个变量映射为滑块（风格：正式↔随意；创意度：0~1；长度：短↔长）。
+- 实时预览：滑块变动时，前端组装完整提示词，发送到后端生成结果，防抖处理。
+
+#### 4.4.3 链式动作库
+- 系统内置若干链式模板（如“写文章”：选题诊断→大纲生成→段落扩写→润色）。
+- 每步实际是一个提示词节点，节点间可传递上下文。
+- 用户可自定义链，拖拽组合。
+- 执行时，引擎顺序调用 LLM，上一步输出作为下一步输入的一部分。允许用户在每步后插入人工编辑再继续。
+
+#### 4.4.4 提示词基因报告
+- 提交提示词文本，后端调用 GLM-4-Flash 诊断，输出：
+  - 歧义度（高/中/低）
+  - 冗余度
+  - 幻觉诱导风险
+  - 改进建议（逐条）
+- 报告存入个人提示词资产库，可搜索复用。
+
+---
+
+## 5. 联动引擎设计
+
+联动引擎是独立后台服务，通过事件总线和定时任务实现模块间数据流动。
+
+### 5.1 事件定义
+主要内部事件：
+- `learning.difficulty_detected` （对话中反复卡顿）
+- `learning.error_locked` （语法点熔断）
+- `checkin.falloff` （打卡中断复盘）
+- `knowledge.note_added` （新笔记入库）
+- `knowledge.review_due` （复习提醒触发）
+- `prompt.optimized` （提示词被优化）
+
+### 5.2 联动逻辑
+1. **学习困难 → 提示词**：监听 `learning.difficulty_detected`，自动调用提示词工坊接口生成专项训练提示词，存入用户的提示词草稿箱，并推送通知。
+2. **打卡复盘 → 知识库**：`checkin.falloff` 事件触发，将复盘内容自动添加为一条“自我观察”笔记，标签`#自律/复盘`。
+3. **专注数据 → 高效时段分析**：每日凌晨定时任务，汇总昨日的专注分数序列，分析峰值时段，将结果写入知识库的“个人效能”笔记。
+4. **知识库高价值笔记 → 学习素材**：笔记被标记“重要”后，自动生成英语精听脚本（调用 LLM 转为对话或短文），推送到学习中心备用。
+5. **每日简报**：凌晨任务收集昨日各模块数据，调用 GLM-4-Flash 生成简报文本，存入消息表，前端首页展示。
+
+### 5.3 实现方式
+使用 FastAPI 的 `BackgroundTasks` 或集成的轻量任务队列（如 Celery+Redis）处理异步事件。对于个人部署，可简化为 APScheduler 定时任务 + 同步函数调用（数据量小，无性能瓶颈）。
+
+---
+
+## 6. 数据库设计
+
+采用 SQLite，文件路径 `./data/island.db`。核心表如下：
+
+### 6.1 用户与配置
+```sql
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    username TEXT UNIQUE,
+    settings JSON  -- 包含偶像、免罚次数、API Key等（API Key也可存环境变量）
+);
+```
+
+### 6.2 英语学习
+```sql
+CREATE TABLE scenarios ( id INTEGER PRIMARY KEY, name TEXT, system_prompt TEXT, is_builtin BOOLEAN );
+CREATE TABLE conversations ( id INTEGER PRIMARY KEY, scenario_id INTEGER, user_id INTEGER, created_at TEXT );
+CREATE TABLE messages ( id INTEGER PRIMARY KEY, conversation_id INTEGER, role TEXT, content TEXT, corrections JSON, timestamp TEXT );
+CREATE TABLE grammar_errors ( id INTEGER PRIMARY KEY, user_id INTEGER, error_type TEXT, count INTEGER, locked BOOLEAN );
+```
+
+### 6.3 打卡
+```sql
+CREATE TABLE tasks ( id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, frequency TEXT, bet_group_id INTEGER NULL );
+CREATE TABLE checkins ( id INTEGER PRIMARY KEY, task_id INTEGER, date TEXT, note TEXT, completed BOOLEAN );
+CREATE TABLE bet_groups ( id INTEGER PRIMARY KEY, name TEXT, stake REAL );  -- 押金仅记录数值
+CREATE TABLE group_members ( group_id INTEGER, user_id INTEGER, joined_date TEXT );
+CREATE TABLE focus_sessions ( id INTEGER PRIMARY KEY, user_id INTEGER, start_time TEXT, end_time TEXT, scores JSON );  -- 每分钟专注分数数组
+CREATE TABLE falloff_logs ( id INTEGER PRIMARY KEY, task_id INTEGER, date TEXT, reason TEXT, adjustment TEXT );
+```
+
+### 6.4 知识库
+```sql
+CREATE TABLE notes ( id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, content TEXT, summary TEXT, tags TEXT, source_url TEXT, embedding BLOB, created_at TEXT, review_interval INTEGER, next_review_at TEXT );
+CREATE TABLE note_relations ( id INTEGER PRIMARY KEY, source_note_id INTEGER, target_note_id INTEGER, relation TEXT );  -- supports/opposes/complements
+```
+
+### 6.5 提示词
+```sql
+CREATE TABLE prompt_templates ( id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, content TEXT, variables JSON );
+CREATE TABLE prompt_optimizations ( id INTEGER PRIMARY KEY, original_answer TEXT, expected_effect TEXT, improved_prompt TEXT, explanation TEXT, created_at TEXT );
+CREATE TABLE prompt_chains ( id INTEGER PRIMARY KEY, name TEXT, steps JSON );  -- 步骤数组[{name, prompt_template_id}]
+```
+
+### 6.6 联动与系统
+```sql
+CREATE TABLE daily_briefings ( id INTEGER PRIMARY KEY, date TEXT, content TEXT );
+CREATE TABLE notifications ( id INTEGER PRIMARY KEY, user_id INTEGER, type TEXT, payload JSON, is_read BOOLEAN, created_at TEXT );
+```
+
+---
+
+## 7. API 接口设计
+
+Base URL: `http://localhost:8000/api`
+
+### 7.1 英语学习
+- `POST /learning/dialogue/start` - 创建新对话，传入 scenario_id
+- `POST /learning/dialogue/{conv_id}/message` - 发送用户消息，返回 AI 回复+纠正
+- `POST /learning/listening/transcribe` - 上传音频，返回文本
+- `POST /learning/listening/question` - 获取理解问题
+- `POST /learning/listening/answer` - 提交回答，返回评估
+- `POST /learning/errors/report` - 报告困难表达
+- `POST /learning/anchors/generate` - 生成记忆锚点图片描述
+
+### 7.2 打卡
+- `POST /checkin/tasks` - 创建任务
+- `POST /checkin/{task_id}/check` - 打卡
+- `GET /checkin/status` - 今日打卡状态
+- `POST /focus/session/start` - 开始自习会话
+- `POST /focus/session/{id}/score` - 上传专注分数（每分钟调用）
+- `POST /focus/session/{id}/end` - 结束会话
+- `POST /checkin/falloff` - 提交堕落复盘
+
+### 7.3 知识库
+- `POST /knowledge/clip` - 剪藏内容（URL 或直接文本）
+- `GET /knowledge/notes` - 列表，支持搜索、标签过滤、语义搜索
+- `GET /knowledge/notes/{id}` - 详情
+- `POST /knowledge/notes/{id}/relations` - 手动添加关系
+- `POST /knowledge/briefing` - 上传长文生成简报
+- `POST /knowledge/review/submit` - 复习谜题答案提交
+
+### 7.4 提示词工坊
+- `POST /prompts/optimize` - 反向拆解
+- `POST /prompts/debug` - 实时预览（传入模板ID+变量值）
+- `POST /prompts/report` - 生成提示词基因报告
+- `GET /prompts/chains` - 获取动作库
+- `POST /prompts/chains/{id}/execute` - 执行链
+- `POST /prompts/chains/{id}/step/continue` - 继续下一阶段（含人工输入）
+
+### 7.5 系统
+- `GET /system/daily-briefing` - 获取最新简报
+- `GET /system/notifications` - 获取通知
+
+---
+
+## 8. 部署与运行
+
+### 8.1 环境准备
+- Docker 与 Docker Compose
+- 智谱 API Key（在 https://open.bigmodel.cn/ 申请，免费）
+- 可选：本地 GPU 用于 Whisper 转写（否则使用 tiny 模型 CPU 亦可）
+
+### 8.2 快速部署
+
+**文件结构**：
+```
+.
+├── docker-compose.yml
+├── backend/
+│   ├── Dockerfile
+│   ├── app/
+│   └── requirements.txt
+└── frontend/
+    ├── Dockerfile
+    └── ...
+```
+
+**docker-compose.yml** 核心：
+```yaml
+version: '3'
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - ZHIPU_API_KEY=${ZHIPU_API_KEY}
+      - DATABASE_URL=sqlite:///data/island.db
+    volumes:
+      - ./data:/app/data
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+```
+
+浏览器访问 `http://localhost:3000`。
+
+### 8.3 非 Docker 运行
+- 后端：`cd backend && pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000`
+- 前端：`cd frontend && npm install && npm run dev`
+
+### 8.4 浏览器插件安装
+- 插件目录提供 `manifest.json`，开发者模式加载，设置中配置后端地址为 `http://localhost:8000`。
+
+---
+
+## 9. 安全与隐私
+
+- **无第三方数据传输**：视频分析完全本地，AI 调用通过自备 Key 直连智谱。
+- **本地存储**：所有用户数据在 SQLite 文件中，无任何云端同步。
+- **API 无鉴权（本地）**：默认不设身份验证，因为仅监听 `localhost`。如需远程访问，可通过 Nginx 反向代理 + Basic Auth 保护。
+- **备份**：系统提供一键导出 Markdown 知识库和 CSV 打卡记录的功能；也可直接拷贝 `data/` 目录。
+
+---
+
+## 10. 注意事项与限制
+
+- **智谱免费限制**：必须遵守免费模型的 QPM/TPM 限制。前端需实现友好提示（如“AI 繁忙，请稍后”），后端实现请求队列。
+- **单用户设计**：当前表结构支持多用户，但界面和联动引擎均假设单一使用者，未来扩展小团体时需增加权限。
+- **离线语音转写**：若智谱无免费 ASR，集成 `faster-whisper` 模型下载至本地，首次启动需下载模型。
+
+---
+
+## 11. 未来扩展
+
+- 支持更多免费模型（如智谱发布新免费模型时动态切换）
+- 移动端 PWA 增强（离线缓存）
+- 知识库自动导入 Kindle 笔记、RSS
+- 与其他开源项目集成（如 Logseq 双向链接）
+
+---
+
